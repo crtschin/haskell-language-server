@@ -4,15 +4,17 @@
 {-# LANGUAGE TypeFamilies      #-}
 module Example where
 
-import qualified Control.Concurrent            as C
-import           Control.Monad                 (when)
-import           Control.Monad.IO.Class        (liftIO)
-import           Data.Maybe                    (isJust)
+import qualified Control.Concurrent             as C
+import           Control.Monad                  (when)
+import           Control.Monad.IO.Class         (liftIO)
+import           Data.Maybe                     (isJust)
 import           Development.IDE.Graph
 import           Development.IDE.Graph.Classes
+import           Development.IDE.Graph.Database (ShakeBuild (..), ShakeDatabase,
+                                                 withShakeBuild)
 import           Development.IDE.Graph.Rule
 import           GHC.Generics
-import           Type.Reflection               (typeRep)
+import           Type.Reflection                (typeRep)
 
 data Rule a = Rule
     deriving (Eq, Generic, Hashable, NFData)
@@ -21,6 +23,13 @@ instance Typeable a => Show (Rule a) where
     show Rule = show $ typeRep @a
 
 type instance RuleResult (Rule a) = a
+
+runBuild :: Maybe [Key] -> ShakeDatabase -> [Action a] -> IO [a]
+runBuild keysChanged db actions =
+    withShakeBuild keysChanged db [] $ \build -> do
+        results <- runInBuild build (parallel actions)
+        waitInitial build
+        pure results
 
 ruleStep :: Rules ()
 ruleStep = addRule $ \(Rule :: Rule ()) _old mode -> do

@@ -16,6 +16,7 @@ import           Data.Default
 import           Data.List.Extra
 import           Data.Maybe
 import qualified Data.Text                      as T
+import           Development.IDE.Test           (waitForSettled)
 import           Development.IDE.Types.Location
 import           Ide.Plugin.Config
 import qualified Language.LSP.Protocol.Lens     as L
@@ -26,7 +27,6 @@ import           Language.LSP.Protocol.Types    hiding
                                                  SemanticTokensEdit (..),
                                                  mkRange)
 import           Language.LSP.Test
-import           Test.Hls                       (waitForTypecheck)
 import qualified Test.Hls.FileSystem            as FS
 import           Test.Hls.FileSystem            (file, text)
 import           Test.Hls.Util
@@ -201,13 +201,13 @@ localCompletionTests = [
     testSessionEmpty "incomplete entries" $ do
         let src a = "data Data = " <> a
         doc <- createDoc "A.hs" "haskell" $ src "AAA"
-        void $ waitForTypecheck doc
+        waitForSettled
         let editA rhs =
                 changeDoc doc [TextDocumentContentChangeEvent . InR . TextDocumentContentChangeWholeDocument $ src rhs]
         editA "AAAA"
-        void $ waitForTypecheck doc
+        waitForSettled
         editA "AAAAA"
-        void $ waitForTypecheck doc
+        waitForSettled
 
         compls <- getCompletions doc (Position 0 15)
         liftIO $ filter ("AAA" `T.isPrefixOf`) (mapMaybe _insertText compls) @?= ["AAAAA"]
@@ -454,7 +454,7 @@ projectCompletionTests =
             [  "module A (anidentifier) where",
                "anidentifier = ()"
             ]
-        _ <- waitForDiagnostics
+        waitForSettled
         -- Note that B does not import A
         doc <- createDoc "B.hs" "haskell" $ T.unlines
             [ "module B where",
@@ -473,7 +473,7 @@ projectCompletionTests =
             [  "module ALocalModule (anidentifier) where",
                "anidentifier = ()"
             ]
-        _ <- waitForDiagnostics
+        waitForSettled
         -- Note that B does not import A
         doc <- createDoc "B.hs" "haskell" $ T.unlines
             [ "module B where",
@@ -520,13 +520,13 @@ projectCompletionTests =
             [ "module A (anidentifier) where"
             , "anidentifier = ()"
             ]
-        _ <- waitForDiagnostics
+        waitForSettled
         doc <- createDoc "B.hs" "haskell" $ T.unlines
             [ "module B where"
             , "import A as CM"
             , "before = CM."
             ]
-        _ <- waitForDiagnostics
+        waitForSettled
         before <- getCompletions doc (Position 2 12)
 
         changeDoc doc [TextDocumentContentChangeEvent . InR . TextDocumentContentChangeWholeDocument $ T.unlines
@@ -535,7 +535,7 @@ projectCompletionTests =
             , "after = C."
             , "stale = CM."
             ]]
-        void $ waitForTypecheck doc
+        waitForSettled
         after <- getCompletions doc (Position 2 10)
         stale <- getCompletions doc (Position 3 11)
 

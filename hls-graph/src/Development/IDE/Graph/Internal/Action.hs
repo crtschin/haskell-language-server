@@ -11,6 +11,7 @@ module Development.IDE.Graph.Internal.Action
 , apply
 , applyWithoutDependency
 , parallel
+, runAction
 , runActions
 , Development.IDE.Graph.Internal.Action.getDirtySet
 , getKeysAndVisitedAge
@@ -128,10 +129,13 @@ applyWithoutDependency ks = do
     (_, vs) <- liftIO $ build db stack ks
     pure vs
 
-runActions :: Database -> [Action a] -> IO [a]
-runActions db xs = do
+runAction :: Database -> Action a -> IO a
+runAction db x = do
     deps <- newIORef mempty
-    runReaderT (fromAction $ parallel xs) $ SAction db deps emptyStack
+    runReaderT (fromAction x) $ SAction db deps emptyStack
+
+runActions :: Database -> [Action a] -> IO [a]
+runActions db xs = runAction db $ parallel xs
 
 -- | Returns the set of dirty keys annotated with their age (in # of builds)
 getDirtySet  :: Action [(Key, Int)]
