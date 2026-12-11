@@ -37,7 +37,6 @@ import           System.Directory
 import           System.FilePath
 import qualified System.IO.Extra
 import           System.IO.Extra                          hiding (withTempDir)
-import           System.Time.Extra
 import           Test.Tasty
 import           Test.Tasty.HUnit
 import           Text.Regex.TDFA                          ((=~))
@@ -1664,9 +1663,7 @@ extendImportTests = testGroup "extend import actions"
 
             mapM_ (\(fileName, contents) -> createDoc fileName "haskell" contents) setUpModules
             docB <- createDoc (fst moduleUnderTest) "haskell" (snd moduleUnderTest)
-            _  <- waitForDiagnostics
-            waitForProgressDone
-
+            waitForSettled
             pure docB
 
         codeActions docB range = do
@@ -1757,8 +1754,7 @@ suggestImportClassMethodTests =
       ]
     template beforeContent range executeTitle expectedContent = do
       doc <- createDoc "A.hs" "haskell" $ T.unlines (beforeContent <> decls)
-      _ <- waitForDiagnostics
-      waitForProgressDone
+      waitForSettled
       action <- pickActionWithTitle executeTitle =<< getCodeActions doc range
       executeCodeAction action
       content <- documentContents doc
@@ -1851,10 +1847,7 @@ suggestImportTests = testGroup "suggest import actions"
       liftIO $ writeFileUTF8 (dir </> "hie.yaml") cradle
       liftIO $ writeFileUTF8 (dir </> "B.hs") $ unlines ["{-# LANGUAGE PatternSynonyms #-}", "module B where", "pattern Some x = Just x"]
       doc <- createDoc "Test.hs" "haskell" before
-      waitForProgressDone
-      _ <- waitForDiagnostics
-      -- there isn't a good way to wait until the whole project is checked atm
-      when waitForCheckProject $ liftIO $ sleep 0.5
+      waitForSettled
       let defLine = fromIntegral $ length imps + 1
           range = Range (Position defLine 0) (Position defLine maxBound)
       actions <- getCodeActions doc range
@@ -1888,8 +1881,7 @@ suggestAddRecordFieldImportTests = testGroup "suggest imports of record fields w
       liftIO $ writeFileUTF8 (dir </> "hie.yaml") cradle
       liftIO $ writeFileUTF8 (dir </> "B.hs") $ unlines ["module B where", "data Foo = Foo { foo :: Int }"]
       doc <- createDoc "Test.hs" "haskell" before
-      waitForProgressDone
-      _ <- waitForDiagnostics
+      waitForSettled
       let defLine = 3
           range = Range (Position defLine 0) (Position defLine maxBound)
       actions <- getCodeActions doc range
@@ -1916,8 +1908,7 @@ suggestAddRecordFieldImportTests = testGroup "suggest imports of record fields w
       liftIO $ writeFileUTF8 (dir </> "B.hs") $ unlines ["module B where", if polymorphicType then "data Foo x = Foo { foo :: x }" else "data Foo = Foo { foo :: Int }"]
       liftIO $ writeFileUTF8 (dir </> "C.hs") $ unlines ["module C where", "import B", "bar = Foo 10" ]
       doc <- createDoc "Test.hs" "haskell" before
-      waitForProgressDone
-      _ <- waitForDiagnostics
+      waitForSettled
       let defLine = 4
           range = Range (Position defLine 0) (Position defLine maxBound)
       actions <- getCodeActions doc range
@@ -1941,9 +1932,7 @@ suggestAddRecordFieldUpdateImportTests = testGroup "suggest imports of record fi
       liftIO $ writeFileUTF8 (dir </> "A.hs") $ unlines ["module A where", "data Foo = Foo { foo :: Int }"]
       liftIO $ writeFileUTF8 (dir </> "B.hs") $ unlines ["module B where", "import A", "bar = Foo 10" ]
       doc <- createDoc "Test.hs" "haskell" before
-      waitForProgressDone
-      diags <- waitForDiagnostics
-      liftIO $ print diags
+      waitForSettled
       let defLine = 2
           range = Range (Position defLine 0) (Position defLine maxBound)
       actions <- getCodeActions doc range
@@ -2001,8 +1990,7 @@ suggestAddCoerceMissingConstructorImportTests = testGroup "suggest imports of ne
           cradle = "cradle: {direct: {arguments: [-hide-all-packages, -package, base, -package, text, -package-env, -, A]}}"
       liftIO $ writeFileUTF8 (dir </> "hie.yaml") cradle
       doc <- createDoc "Test.hs" "haskell" before
-      waitForProgressDone
-      _ <- waitForDiagnostics
+      waitForSettled
       let defLine = 3
           range = Range (Position defLine 0) (Position defLine maxBound)
       actions <- getCodeActions doc range
@@ -2026,8 +2014,7 @@ suggestAddGenericMissingConstructorImportTests = testGroup "suggest imports of t
           cradle = "cradle: {direct: {arguments: [-hide-all-packages, -package, base, -package, text, -package-env, -, A]}}"
       liftIO $ writeFileUTF8 (dir </> "hie.yaml") cradle
       doc <- createDoc "Test.hs" "haskell" before
-      waitForProgressDone
-      _ <- waitForDiagnostics
+      waitForSettled
       let defLine = 3
           range = Range (Position defLine 0) (Position defLine maxBound)
       actions <- getCodeActions doc range
@@ -2376,8 +2363,7 @@ suggestHideShadowTests =
     void $ createDoc "B.hs" "haskell" $ T.unlines docB
     void $ createDoc "C.hs" "haskell" $ T.unlines docC
     doc <- createDoc "A.hs" "haskell" $ T.unlines (header <> origin)
-    void waitForDiagnostics
-    waitForProgressDone
+    waitForSettled
     cas <- getCodeActions doc (Range (Position (fromIntegral $ line1 + length header) col1) (Position (fromIntegral $ line2 + length header) col2))
     void $ k [x | x@(InR ca) <- cas, "Hide" `T.isPrefixOf` (ca ^. L.title)]
     contentAfter <- documentContents doc

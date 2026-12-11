@@ -29,6 +29,7 @@ module Development.IDE.Test
   , getFilesOfInterest
   , waitForTypecheck
   , waitForBuildQueue
+  , waitForSettled
   , getStoredKeys
   , waitForCustomMessage
   , waitForGC
@@ -229,6 +230,10 @@ waitForTypecheck tid = ideResultSuccess <$> waitForAction "typecheck" tid
 
 waitForBuildQueue :: Session ()
 waitForBuildQueue = callTestPlugin WaitForShakeQueue
+
+-- | Wait until every earlier edit is built and its diagnostics have arrived.
+waitForSettled :: Session ()
+waitForSettled = callTestPlugin WaitForSettled
 
 getFilesOfInterest :: Session [FilePath]
 getFilesOfInterest = callTestPlugin GetFilesOfInterest

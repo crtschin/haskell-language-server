@@ -62,7 +62,8 @@ data TestRequest
     = BlockSeconds Seconds           -- ^ :: Null
     | GetInterfaceFilesDir Uri       -- ^ :: String
     | GetShakeSessionQueueCount      -- ^ :: Number
-    | WaitForShakeQueue -- ^ Block until the Shake queue is empty. Returns Null
+    | WaitForShakeQueue              -- ^ :: Null
+    | WaitForSettled                 -- ^ :: Null
     | WaitForIdeRule String Uri      -- ^ :: WaitForIdeRuleResult
     | WaitForIdeRules String [Uri]   -- ^ :: [WaitForIdeRuleResult]
     | GetBuildKeysVisited        -- ^ :: [(String]
@@ -113,6 +114,9 @@ testRequestHandler s WaitForShakeQueue = liftIO $ do
     atomically $ do
         n <- countQueue $ actionQueue $ shakeExtras s
         when (n>0) retry
+    return $ Right A.Null
+testRequestHandler s WaitForSettled = liftIO $ do
+    waitForBuildSettled $ shakeExtras s
     return $ Right A.Null
 testRequestHandler s (WaitForIdeRule k file) = liftIO $ do
     let nfp = fromUri $ toNormalizedUri file

@@ -10,9 +10,7 @@ import           Control.Exception                       (bracket_)
 import           Control.Monad                           (void)
 import           Control.Monad.IO.Class                  (MonadIO (..))
 import           Development.IDE.Graph                   (shakeOptions)
-import           Development.IDE.Graph.Database          (shakeNewDatabase,
-                                                          shakeRunDatabase,
-                                                          shakeRunDatabaseForKeys)
+import           Development.IDE.Graph.Database          (shakeNewDatabase)
 import           Development.IDE.Graph.Internal.Database (build, incDatabase)
 import           Development.IDE.Graph.Internal.Key
 import           Development.IDE.Graph.Internal.Types
@@ -46,61 +44,61 @@ spec = do
       ruleSubBranch count
       ruleStep1 count1
     -- bootstrapping the database
-    _ <- shakeRunDatabase db $ pure $ apply1 CountRule -- count = 1
+    _ <- runBuild Nothing db $ pure $ apply1 CountRule -- count = 1
     let child = newKey SubBranchRule
     let parent = newKey CountRule
     -- instruct to RunDependenciesChanged then CountRule should be recomputed
     -- result should be changed 0, build 1
-    _res1 <- shakeRunDatabaseForKeys (Just [child]) db [apply1 CountRule] -- count = 2
+    _res1 <- runBuild (Just [child]) db [apply1 CountRule] -- count = 2
     -- since child changed = parent build
     -- instruct to RunDependenciesSame then CountRule should not be recomputed
     -- result should be changed 0, build 1
-    _res3 <- shakeRunDatabaseForKeys (Just [parent]) db [apply1 CountRule] -- count = 2
+    _res3 <- runBuild (Just [parent]) db [apply1 CountRule] -- count = 2
     -- invariant child changed = parent build should remains after RunDependenciesSame
     -- this used to be a bug, with additional computation, see https://github.com/haskell/haskell-language-server/pull/4238
-    _res3 <- shakeRunDatabaseForKeys (Just [parent]) db [apply1 CountRule] -- count = 2
+    _res3 <- runBuild (Just [parent]) db [apply1 CountRule] -- count = 2
     c1 <- readMVar count1
     c1 `shouldBe` 2
   describe "apply1" $ do
     it "computes a rule with no dependencies" $ do
       db <- shakeNewDatabase shakeOptions ruleUnit
-      res <- shakeRunDatabase db $
+      res <- runBuild Nothing db $
         pure $ apply1 (Rule @())
       res `shouldBe` [()]
     it "computes a rule with one dependency" $ do
       db <- shakeNewDatabase shakeOptions $ do
         ruleUnit
         ruleBool
-      res <- shakeRunDatabase db $ pure $ apply1 Rule
+      res <- runBuild Nothing db $ pure $ apply1 Rule
       res `shouldBe` [True]
     it "tracks direct dependencies" $ do
-      db@(ShakeDatabase _ _ theDb) <- shakeNewDatabase shakeOptions $ do
+      db@(ShakeDatabase _ theDb) <- shakeNewDatabase shakeOptions $ do
         ruleUnit
         ruleBool
       let theKey = Rule @Bool
-      res <- shakeRunDatabase db $
+      res <- runBuild Nothing db $
         pure $ apply1 theKey
       res `shouldBe` [True]
       Just (Clean res) <- lookup (newKey theKey) <$> getDatabaseValues theDb
       resultDeps res `shouldBe` ResultDeps [singletonKeySet $ newKey (Rule @())]
     it "tracks reverse dependencies" $ do
-      db@(ShakeDatabase _ _ Database {..}) <- shakeNewDatabase shakeOptions $ do
+      db@(ShakeDatabase _ Database {..}) <- shakeNewDatabase shakeOptions $ do
         ruleUnit
         ruleBool
       let theKey = Rule @Bool
-      res <- shakeRunDatabase db $
+      res <- runBuild Nothing db $
         pure $ apply1 theKey
       res `shouldBe` [True]
       Just KeyDetails {..} <- atomically $ STM.lookup (newKey (Rule @())) databaseValues
       keyReverseDeps `shouldBe` singletonKeySet (newKey theKey)
     it "rethrows exceptions" $ do
       db <- shakeNewDatabase shakeOptions $ addRule $ \(Rule :: Rule ()) _old _mode -> error "boom"
-      let res = shakeRunDatabase db $ pure $ apply1 (Rule @())
+      let res = runBuild Nothing db $ pure $ apply1 (Rule @())
       res `shouldThrow` anyErrorCall
     it "computes a rule with branching dependencies does not invoke phantom dependencies #3423" $ do
       cond <- C.newMVar True
       count <- C.newMVar 0
-      (ShakeDatabase _ _ theDb) <- shakeNewDatabase shakeOptions $ do
+      (ShakeDatabase _ theDb) <- shakeNewDatabase shakeOptions $ do
         ruleUnit
         ruleCond cond
         ruleSubBranch count
@@ -120,14 +118,14 @@ spec = do
       snd countRes `shouldBe` [1 :: Int]
 
   describe "applyWithoutDependency" $ it "does not track dependencies" $ do
-    db@(ShakeDatabase _ _ theDb) <- shakeNewDatabase shakeOptions $ do
+    db@(ShakeDatabase _ theDb) <- shakeNewDatabase shakeOptions $ do
       ruleUnit
       addRule $ \Rule _old _mode -> do
           [()] <- applyWithoutDependency [Rule]
           return $ RunResult ChangedRecomputeDiff "" True $ return ()
 
     let theKey = Rule @Bool
-    res <- shakeRunDatabase db $
+    res <- runBuild Nothing db $
       pure $ applyWithoutDependency [theKey]
     res `shouldBe` [[True]]
     Just (Clean res) <- lookup (newKey theKey) <$> getDatabaseValues theDb
@@ -140,7 +138,7 @@ spec = do
                           (atomically $ modifyTVar' running pred)
                           (C.threadDelay maxBound)
           waitRunning n = timeout 2_000_000 $ atomically $ readTVar running >>= check . (== n)
-      (ShakeDatabase _ _ theDb) <- shakeNewDatabase shakeOptions (ruleCycleAfterVictim leaf)
+      (ShakeDatabase _ theDb) <- shakeNewDatabase shakeOptions (ruleCycleAfterVictim leaf)
       -- A previous result makes the stale thunk refresh its deps, and two dirty
       -- deps make that refresh spawn a thread.
       _ <- build theDb emptyStack [CycleRule 1]

@@ -8,7 +8,8 @@ import           Development.IDE.GHC.Compat  (GhcVersion (..), ghcVersion)
 import           Development.IDE.GHC.Util
 import           Development.IDE.Test        (expectCurrentDiagnostics,
                                               expectDiagnostics,
-                                              expectNoMoreDiagnostics)
+                                              expectNoMoreDiagnostics,
+                                              waitForSettled)
 import           Language.LSP.Protocol.Types hiding (SemanticTokenAbsolute (..),
                                               SemanticTokenRelative (..),
                                               SemanticTokensEdit (..), mkRange)
@@ -287,7 +288,8 @@ thStaleBytecodeTestFor name dataDir leafFile tag = testCase name $ runWithExtraF
     adoc <- createDoc aPath "haskell" aSource
     cdoc <- createDoc cPath "haskell" cSource
 
-    expectDiagnostics [("C.hs", [(DiagnosticSeverity_Warning, (7, 5), tag <> " 1", Nothing)])]
+    waitForSettled
+    expectCurrentDiagnostics cdoc [(DiagnosticSeverity_Warning, (7, 5), tag <> " 1", Nothing)]
 
     -- Change the value of the leaf without changing its interface, so the
     -- modules in between are not recompiled and only their loaded bytecode
@@ -298,10 +300,11 @@ thStaleBytecodeTestFor name dataDir leafFile tag = testCase name $ runWithExtraF
     changeDoc cdoc [TextDocumentContentChangeEvent . InR . TextDocumentContentChangeWholeDocument $
         cSource <> "foo=()"]
 
-    expectDiagnostics
-        [("C.hs", [ (DiagnosticSeverity_Warning, (7, 5), tag <> " 2", Nothing)
-                  , (DiagnosticSeverity_Warning, (8, 0), "Top-level binding", Just "GHC-38417")
-                  ])]
+    waitForSettled
+    expectCurrentDiagnostics cdoc
+        [ (DiagnosticSeverity_Warning, (7, 5), tag <> " 2", Nothing)
+        , (DiagnosticSeverity_Warning, (8, 0), "Top-level binding", Just "GHC-38417")
+        ]
 
     closeDoc adoc
     closeDoc cdoc
@@ -326,7 +329,8 @@ thLinkingTest unboxed = testCase name $ runWithExtraFiles dir $ \dir -> do
     adoc <- createDoc aPath "haskell" aSource
     bdoc <- createDoc bPath "haskell" bSource
 
-    expectDiagnostics [("THB.hs", [(DiagnosticSeverity_Warning, (4,1), "Top-level binding", Just "GHC-38417")])]
+    waitForSettled
+    expectCurrentDiagnostics bdoc [(DiagnosticSeverity_Warning, (4,1), "Top-level binding", Just "GHC-38417")]
 
     let aSource' = T.unlines $ init (init (T.lines aSource)) ++ ["th :: DecsQ", "th = [d| a = False|]"]
     changeDoc adoc [TextDocumentContentChangeEvent . InR $ TextDocumentContentChangeWholeDocument aSource']
@@ -334,7 +338,7 @@ thLinkingTest unboxed = testCase name $ runWithExtraFiles dir $ \dir -> do
     -- modify b too
     let bSource' = T.unlines $ init (T.lines bSource) ++ ["$th"]
     changeDoc bdoc [TextDocumentContentChangeEvent . InR $ TextDocumentContentChangeWholeDocument bSource']
-    _ <- waitForDiagnostics
+    waitForSettled
 
     expectCurrentDiagnostics bdoc [(DiagnosticSeverity_Warning, (4,1), "Top-level binding", Just "GHC-38417")]
 

@@ -4,6 +4,7 @@
 module Development.IDE.Core.Debouncer
     ( Debouncer
     , registerEvent
+    , flushDebouncer
     , withAsyncDebouncer
     , noopDebouncer
     ) where
@@ -13,7 +14,7 @@ import           Control.Concurrent.STM       (STM, TVar, check, modifyTVar',
                                                newTVarIO, readTVar, readTVarIO,
                                                registerDelay, writeTVar)
 import           Control.Concurrent.STM.Stats (atomically)
-import           Control.Exception            (finally, mask)
+import           Control.Exception            (bracket_, finally, mask)
 import           Control.Exception.Safe       (tryAny)
 import           Control.Monad                (forever, unless, void, when)
 import           Data.Foldable                (for_)
@@ -34,7 +35,11 @@ import           System.Time.Extra            (Seconds)
 --
 -- We abstract over the debouncer used so we an use a proper debouncer in the IDE but disable
 -- debouncing in the DAML CLI compiler.
-newtype Debouncer k = Debouncer { registerEvent :: Seconds -> k -> IO () -> IO () }
+data Debouncer k = Debouncer
+    { registerEvent  :: Seconds -> k -> IO () -> IO ()
+    , flushDebouncer :: IO ()
+      -- ^ Fire the events registered so far and wait
+    }
 
 -- | The events of a key. A key with neither is not in the map.
 data Slot = Slot
@@ -49,14 +54,18 @@ data Events k = Events
       -- ^ When pending events are due. Replaced events leave stale entries.
     , wakeups  :: TVar Int
       -- ^ Wakes the worker before its timer, for a new earliest deadline
+    , flushers :: TVar Int
     }
 
 -- | Debouncer used in the IDE that delays events as expected. A worker that
 -- lives as long as the given action runs the delayed events.
 withAsyncDebouncer :: (Eq k, Hashable k) => (Debouncer k -> IO a) -> IO a
 withAsyncDebouncer body = do
-    events <- Events <$> STM.newIO <*> newTVarIO Map.empty <*> newTVarIO 0
-    result <- race (runDelayedEvents events) $ body (Debouncer (asyncRegisterEvent events))
+    events <- Events <$> STM.newIO <*> newTVarIO Map.empty <*> newTVarIO 0 <*> newTVarIO 0
+    result <- race (runDelayedEvents events) $ body Debouncer
+        { registerEvent = asyncRegisterEvent events
+        , flushDebouncer = asyncFlush events
+        }
     pure $ either absurd id result
 
 -- | Register an event that will fire after the given delay if no other event
@@ -80,8 +89,9 @@ asyncRegisterEvent events delay k fire
             slot <- STM.lookup k (slots events)
             STM.insert (Slot (maybe False running slot) (Just (due, fire))) k (slots events)
             earliest <- Map.lookupMin <$> readTVar (schedule events)
+            flushing <- (> 0) <$> readTVar (flushers events)
             modifyTVar' (schedule events) (Map.insertWith (++) due [k])
-            when (maybe True (\(first, _) -> due < first) earliest) $
+            when (flushing || maybe True (\(first, _) -> due < first) earliest) $
                 modifyTVar' (wakeups events) succ
 
 -- | Schedules the event registered while the key was running
@@ -108,16 +118,19 @@ runDelayedEvents events = forever $ do
     unless ran $ waitForWork seen now
   where
     takeDue now = do
-        (ready, later) <- Map.spanAntitone (<= now) <$> readTVar (schedule events)
+        flushing <- (> 0) <$> readTVar (flushers events)
+        (ready, later) <- if flushing
+            then (, Map.empty) <$> readTVar (schedule events)
+            else Map.spanAntitone (<= now) <$> readTVar (schedule events)
         writeTVar (schedule events) later
         catMaybes <$> sequence
-            [ claim at k | (at, ks) <- Map.toList ready, k <- ks ]
+            [ claim flushing at k | (at, ks) <- Map.toList ready, k <- ks ]
 
     -- Skips stale entries, and running keys that 'finishRunning' reschedules
-    claim at k = do
+    claim flushing at k = do
         slot <- STM.lookup k (slots events)
         case slot of
-            Just (Slot False (Just (due, fire))) | due == at -> do
+            Just (Slot False (Just (due, fire))) | flushing || due == at -> do
                 STM.insert (Slot True Nothing) k (slots events)
                 pure (Just (k, fire))
             _ -> pure Nothing
@@ -135,6 +148,18 @@ runDelayedEvents events = forever $ do
             woken <- (/= seen) <$> readTVar (wakeups events)
             check (fired || woken)
 
+asyncFlush :: Events k -> IO ()
+asyncFlush events = bracket_ start stop waitIdle
+  where
+    start = atomically $ do
+        modifyTVar' (flushers events) succ
+        modifyTVar' (wakeups events) succ
+    stop = atomically $ modifyTVar' (flushers events) pred
+    waitIdle = atomically $ STM.null (slots events) >>= check
+
 -- | Debouncer used in the DAML CLI compiler that emits events immediately.
 noopDebouncer :: Debouncer k
-noopDebouncer = Debouncer $ \_ _ fire -> fire
+noopDebouncer = Debouncer
+    { registerEvent = \_ _ fire -> fire
+    , flushDebouncer = mempty
+    }

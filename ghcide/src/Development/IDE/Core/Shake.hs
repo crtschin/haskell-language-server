@@ -32,6 +32,7 @@ module Development.IDE.Core.Shake(
     shakeOpen, shakeShut,
     shakeEnqueue,
     newSession,
+    waitForBuildSettled,
     use, useNoFile, uses, useWithStaleFast, useWithStaleFast', delayedAction,
     useWithSeparateFingerprintRule,
     useWithSeparateFingerprintRule_,
@@ -154,12 +155,13 @@ import           Development.IDE.GHC.Orphans            ()
 import           Development.IDE.Graph                  hiding (ShakeValue,
                                                          action)
 import qualified Development.IDE.Graph                  as Shake
-import           Development.IDE.Graph.Database         (ShakeDatabase,
+import           Development.IDE.Graph.Database         (ShakeBuild (..),
+                                                         ShakeDatabase,
                                                          shakeGetBuildStep,
                                                          shakeGetDatabaseKeys,
                                                          shakeNewDatabase,
                                                          shakeProfileDatabase,
-                                                         shakeRunDatabaseForKeys)
+                                                         withShakeBuild)
 import           Development.IDE.Graph.Rule
 import           Development.IDE.Types.Action
 import           Development.IDE.Types.Diagnostics
@@ -303,7 +305,6 @@ data ShakeExtras = ShakeExtras
     ,publishedDiagnostics :: STM.Map NormalizedUri [FileDiagnostic]
     -- ^ This represents the set of diagnostics that we have published.
     -- Due to debouncing not every change might get published.
-
     ,semanticTokensCache:: STM.Map NormalizedFilePath SemanticTokens
     -- ^ Cache of last response of semantic tokens for each file,
     -- so we can compute deltas for semantic tokens(SMethod_TextDocumentSemanticTokensFullDelta).
@@ -352,6 +353,14 @@ data ShakeExtras = ShakeExtras
       -- ^ Queue of restart actions to be run.
     , loaderQueue :: LoaderQueue
       -- ^ Queue of loader actions to be run.
+    , sessionCounts :: TVar SessionCounts
+    }
+
+-- | For 'waitForBuildSettled'
+data SessionCounts = SessionCounts
+    { sessionsStarted :: !Int
+    , newestSettled   :: !Int
+      -- ^ The generation of the newest finished session
     }
 
 type WithProgressFunc = forall a.
@@ -749,6 +758,7 @@ shakeOpen recorder lspEnv defaultConfig idePlugins debouncer
 
         let clientCapabilities = maybe def LSP.resClientCapabilities lspEnv
         dirtyKeys <- newTVarIO mempty
+        sessionCounts <- newTVarIO (SessionCounts 0 0)
         -- Take one VFS snapshot at the start
         vfsVar <- newTVarIO =<< vfsSnapshot lspEnv
         pure ShakeExtras{shakeRecorder = recorder, ..}
@@ -867,6 +877,15 @@ shakeRestart recorder IdeState{..} vfs reason acts ioActionBetweenShakeSession =
             sleep seconds
             logWith recorder Error (LogBuildSessionRestartTakingTooLong seconds)
 
+-- | Block until the latest session has finished and diagnostics have been sent
+waitForBuildSettled :: ShakeExtras -> IO ()
+waitForBuildSettled ShakeExtras{sessionCounts, actionQueue, debouncer} = do
+    atomically $ do
+        counts <- readTVar sessionCounts
+        queued <- countQueue actionQueue
+        check (newestSettled counts == sessionsStarted counts && queued == 0)
+    flushDebouncer debouncer
+
 -- | Enqueue an action in the existing 'ShakeSession'.
 --   Returns a computation to block until the action is run, propagating exceptions.
 --   Assumes a 'ShakeSession' is available.
@@ -902,6 +921,9 @@ newSession
     -> String
     -> IO ShakeSession
 newSession recorder extras@ShakeExtras{..} vfsMod shakeDb acts reason = do
+    session <- atomically $ do
+        modifyTVar' sessionCounts $ \counts -> counts{sessionsStarted = sessionsStarted counts + 1}
+        sessionsStarted <$> readTVar sessionCounts
 
     -- Take a new VFS snapshot
     case vfsMod of
@@ -914,12 +936,11 @@ newSession recorder extras@ShakeExtras{..} vfsMod shakeDb acts reason = do
         if optRunSubset
           then Just <$> readTVarIO dirtyKeys
           else return Nothing
+    superseded <- newTVarIO False
     let
-        -- A daemon-like action used to inject additional work
-        -- Runs actions from the work queue sequentially
-        pumpActionThread otSpan = do
-            d <- liftIO $ atomicallyNamed "action queue - pop" $ popQueue actionQueue
-            actionFork (run otSpan d) $ \_ -> pumpActionThread otSpan
+        pumpActionThread build otSpan = do
+            d <- atomicallyNamed "action queue - pop" $ popQueue actionQueue
+            withAsync (runInBuild build (run otSpan d)) $ \_ -> pumpActionThread build otSpan
 
         -- TODO figure out how to thread the otSpan into defineEarlyCutoff
         run _otSpan d  = do
@@ -935,15 +956,21 @@ newSession recorder extras@ShakeExtras{..} vfsMod shakeDb acts reason = do
           setTag otSpan "reason" (fromString reason)
           setTag otSpan "queue" (fromString $ unlines $ map actionName reenqueued)
           whenJust allPendingKeys $ \kk -> setTag otSpan "keys" (BS8.pack $ unlines $ map show $ toListKeySet kk)
-          let keysActs = pumpActionThread otSpan : map (run otSpan) (reenqueued ++ acts)
+          -- Marks this session's actions as done for 'waitForBuildSettled'
+          let settle = atomically $ modifyTVar' sessionCounts $ \counts ->
+                counts{newestSettled = max session (newestSettled counts)}
+          let initialActions = map (run otSpan) (reenqueued ++ acts)
           res <- try @SomeException $
-            restore $ shakeRunDatabaseForKeys (toListKeySet <$> allPendingKeys) shakeDb keysActs
+            restore $ withShakeBuild (toListKeySet <$> allPendingKeys) shakeDb initialActions $ \build ->
+              concurrently_ (waitInitial build >> settle) (pumpActionThread build otSpan)
           return $ do
               let exception =
                     case res of
                       Left (fromException -> Just AsyncCancelled) -> Nothing
                       Left e                                      -> Just e
                       _                                           -> Nothing
+              replaced <- readTVarIO superseded
+              unless replaced settle
               logWith recorder Debug $ LogBuildSessionFinish exception
 
     -- Do the work in a background thread
@@ -957,7 +984,9 @@ newSession recorder extras@ShakeExtras{..} vfsMod shakeDb acts reason = do
     --  Cancelling is required to flush the Shake database when either
     --  the filesystem or the Ghc configuration have changed
     let cancelShakeSession :: IO ()
-        cancelShakeSession = cancel workThread
+        cancelShakeSession = do
+            atomically $ writeTVar superseded True
+            cancel workThread
 
     pure (ShakeSession{..})
 

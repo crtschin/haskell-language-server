@@ -86,7 +86,7 @@ waitForDatabaseRunningKeysAction = getDatabase >>= liftIO . waitForDatabaseRunni
 ---------------------------------------------------------------------
 -- DATABASE
 
-data ShakeDatabase = ShakeDatabase !Int [Action ()] Database
+data ShakeDatabase = ShakeDatabase [Action ()] Database
 
 newtype Step = Step Int
     deriving newtype (Eq,Ord,Hashable,Show)

@@ -3,8 +3,7 @@
 module DatabaseSpec where
 
 import           Development.IDE.Graph                   (newKey, shakeOptions)
-import           Development.IDE.Graph.Database          (shakeNewDatabase,
-                                                          shakeRunDatabase)
+import           Development.IDE.Graph.Database          (shakeNewDatabase)
 import           Development.IDE.Graph.Internal.Action   (apply1)
 import           Development.IDE.Graph.Internal.Database (compute, incDatabase)
 import           Development.IDE.Graph.Internal.Rules    (addRule)
@@ -23,12 +22,12 @@ spec = do
                 addRule $ \Rule _old _mode -> do
                     True <- apply1 (Rule @Bool)
                     return $ RunResult ChangedRecomputeDiff "" () (return ())
-            let res = shakeRunDatabase db $ pure $ apply1 (Rule @())
+            let res = runBuild Nothing db $ pure $ apply1 (Rule @())
             timeout 1 res `shouldThrow` \StackException{} -> True
 
     describe "compute" $ do
       it "build step and changed step updated correctly" $ do
-        (ShakeDatabase _ _ theDb) <- shakeNewDatabase shakeOptions $ do
+        (ShakeDatabase _ theDb) <- shakeNewDatabase shakeOptions $ do
           ruleStep
 
         let k = newKey $ Rule @()
