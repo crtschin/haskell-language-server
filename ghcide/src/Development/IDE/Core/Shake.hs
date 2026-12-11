@@ -1452,19 +1452,26 @@ updateFileDiagnostics recorder fp ver k ShakeExtras{diagnostics, hiddenDiagnosti
         _ <- liftIO $ atomicallyNamed "diagnostics - hidden" $ update (addTagUnsafe "hidden ") currentHidden hiddenDiagnostics
         let uri' = filePathToUri' fp
         let delay = if null newDiags then 0.1 else 0
-        registerEvent debouncer delay uri' $ withTrace ("report diagnostics " <> fromString (fromNormalizedFilePath fp)) $ \tag -> do
-            join $ mask_ $ do
-                lastPublish <- atomicallyNamed "diagnostics - publish" $ STM.focus (Focus.lookupWithDefault [] <* Focus.insert newDiags) uri' publishedDiagnostics
-                let action = when (lastPublish /= newDiags) $ case lspEnv of
-                        Nothing -> -- Print an LSP event.
-                            logWith recorder Info $ LogDiagsDiffButNoLspEnv newDiags
-                        Just env -> LSP.runLspT env $ do
-                            liftIO $ tag "count" (show $ Prelude.length newDiags)
-                            liftIO $ tag "key" (show k)
-                            LSP.sendNotification SMethod_TextDocumentPublishDiagnostics $
-                                LSP.PublishDiagnosticsParams (fromNormalizedUri uri') (fmap fromIntegral ver) (map fdLspDiagnostic newDiags)
-                return action
+        registerEvent debouncer delay uri' $ withTrace ("report diagnostics " <> fromString (fromNormalizedFilePath fp)) $ \tag ->
+            mask_ $ publishStored tag uri'
     where
+        -- Publishes the stored diagnostics, not those the event was registered
+        -- with, as they may be stale
+        publishStored tag uri = do
+            item <- atomically $ STM.lookup uri diagnostics
+            let toPublish = maybe [] getDiagnosticsFromStore item
+                version = item >>= \(StoreItem' v _) -> v
+            lastPublish <- atomicallyNamed "diagnostics - publish" $
+                STM.focus (Focus.lookupWithDefault [] <* Focus.insert toPublish) uri publishedDiagnostics
+            when (lastPublish /= toPublish) $ case lspEnv of
+                Nothing -> -- Print an LSP event.
+                    logWith recorder Info $ LogDiagsDiffButNoLspEnv toPublish
+                Just env -> LSP.runLspT env $ do
+                    liftIO $ tag "count" (show $ Prelude.length toPublish)
+                    liftIO $ tag "key" (show k)
+                    LSP.sendNotification SMethod_TextDocumentPublishDiagnostics $
+                        LSP.PublishDiagnosticsParams (fromNormalizedUri uri) (fmap fromIntegral version) (map fdLspDiagnostic toPublish)
+
         diagsFromRule :: Diagnostic -> Diagnostic
         diagsFromRule c@Diagnostic{_range}
             | coerce ideTesting = c & L.relatedInformation ?~
