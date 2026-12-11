@@ -260,6 +260,18 @@
     - Development.IDE.GHC.Util
     - Development.IDE.Plugin.CodeAction.Util
 
+  - name: waitForDiagnostics
+    within:
+    - AsyncTests
+    - CodeLensTests
+    - CompletionTests
+    - Experiments
+    - HieBios
+    - HighlightTests
+    - Main
+    - Test.AddArgument
+    message: "Use waitForSettled, then getCurrentDiagnostics or expectCurrentDiagnostics"
+
 # We really do not want novel usages of restricted functions, and mere
 # Warning is not enough to prevent those consistently; you need a build failure.
 - error: {name: Avoid restricted function}
