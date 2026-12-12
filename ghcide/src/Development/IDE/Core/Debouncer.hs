@@ -4,55 +4,137 @@
 module Development.IDE.Core.Debouncer
     ( Debouncer
     , registerEvent
-    , newAsyncDebouncer
+    , withAsyncDebouncer
     , noopDebouncer
     ) where
 
-import           Control.Concurrent.Async
-import           Control.Concurrent.STM.Stats (atomically, atomicallyNamed)
-import           Control.Exception
-import           Control.Monad                (join)
-import           Data.Foldable                (traverse_)
+import           Control.Concurrent.Async     (mapConcurrently_, race)
+import           Control.Concurrent.STM       (STM, TVar, check, modifyTVar',
+                                               newTVarIO, readTVar, readTVarIO,
+                                               registerDelay, writeTVar)
+import           Control.Concurrent.STM.Stats (atomically)
+import           Control.Exception            (finally, mask)
+import           Control.Exception.Safe       (tryAny)
+import           Control.Monad                (forever, unless, void, when)
+import           Data.Foldable                (for_)
 import           Data.Hashable
-import qualified Focus
+import qualified Data.Map.Strict              as Map
+import           Data.Maybe                   (catMaybes)
+import           Data.Void                    (Void, absurd)
+import           GHC.Clock                    (getMonotonicTime)
 import qualified StmContainers.Map            as STM
-import           System.Time.Extra
+import           System.Time.Extra            (Seconds)
 
 -- | A debouncer can be used to avoid triggering many events
 -- (e.g. diagnostics) for the same key (e.g. the same file)
 -- within a short timeframe. This is accomplished
 -- by delaying each event for a given time. If another event
 -- is registered for the same key within that timeframe,
--- only the new event will fire.
+-- only the new event will fire. Events for one key never run concurrently.
 --
 -- We abstract over the debouncer used so we an use a proper debouncer in the IDE but disable
 -- debouncing in the DAML CLI compiler.
 newtype Debouncer k = Debouncer { registerEvent :: Seconds -> k -> IO () -> IO () }
 
--- | Debouncer used in the IDE that delays events as expected.
-newAsyncDebouncer :: (Eq k, Hashable k) => IO (Debouncer k)
-newAsyncDebouncer = Debouncer . asyncRegisterEvent <$> STM.newIO
+-- | The events of a key. A key with neither is not in the map.
+data Slot = Slot
+    { running :: !Bool
+    , pending :: !(Maybe (Seconds, IO ()))
+      -- ^ The latest delayed event and when it is due
+    }
+
+data Events k = Events
+    { slots    :: STM.Map k Slot
+    , schedule :: TVar (Map.Map Seconds [k])
+      -- ^ When pending events are due. Replaced events leave stale entries.
+    , wakeups  :: TVar Int
+      -- ^ Wakes the worker before its timer, for a new earliest deadline
+    }
+
+-- | Debouncer used in the IDE that delays events as expected. A worker that
+-- lives as long as the given action runs the delayed events.
+withAsyncDebouncer :: (Eq k, Hashable k) => (Debouncer k -> IO a) -> IO a
+withAsyncDebouncer body = do
+    events <- Events <$> STM.newIO <*> newTVarIO Map.empty <*> newTVarIO 0
+    result <- race (runDelayedEvents events) $ body (Debouncer (asyncRegisterEvent events))
+    pure $ either absurd id result
 
 -- | Register an event that will fire after the given delay if no other event
--- for the same key gets registered until then.
+-- for the same key gets registered until then. An event without delay fires in
+-- the calling thread once the key's running event, if any, has finished.
 --
--- If there is a pending event for the same key, the pending event will be killed.
 -- Events are run unmasked so it is up to the user of `registerEvent`
 -- to mask if required.
-asyncRegisterEvent :: (Eq k, Hashable k) => STM.Map k (Async ()) -> Seconds -> k -> IO () -> IO ()
-asyncRegisterEvent d 0 k fire = do
-    join $ atomically $ do
-        prev <- STM.focus Focus.lookupAndDelete k d
-        return $ traverse_ cancel prev
-    fire
-asyncRegisterEvent d delay k fire = mask_ $ do
-    a <- asyncWithUnmask $ \unmask -> unmask $ do
-        sleep delay
-        fire
-        atomically $ STM.delete k d
-    prev <- atomicallyNamed "debouncer" $ STM.focus (Focus.lookup <* Focus.insert a) k d
-    traverse_ cancel prev
+asyncRegisterEvent :: (Eq k, Hashable k) => Events k -> Seconds -> k -> IO () -> IO ()
+asyncRegisterEvent events delay k fire
+    | delay == 0 = mask $ \restore -> do
+        atomically $ do
+            slot <- STM.lookup k (slots events)
+            check (not (maybe False running slot))
+            STM.insert (Slot True Nothing) k (slots events)
+        restore fire `finally` atomically (finishRunning events k)
+    | otherwise = do
+        now <- getMonotonicTime
+        let due = now + delay
+        atomically $ do
+            slot <- STM.lookup k (slots events)
+            STM.insert (Slot (maybe False running slot) (Just (due, fire))) k (slots events)
+            earliest <- Map.lookupMin <$> readTVar (schedule events)
+            modifyTVar' (schedule events) (Map.insertWith (++) due [k])
+            when (maybe True (\(first, _) -> due < first) earliest) $
+                modifyTVar' (wakeups events) succ
+
+-- | Schedules the event registered while the key was running
+finishRunning :: (Eq k, Hashable k) => Events k -> k -> STM ()
+finishRunning events k = do
+    slot <- STM.lookup k (slots events)
+    case pending =<< slot of
+        Just (due, fire) -> do
+            STM.insert (Slot False (Just (due, fire))) k (slots events)
+            modifyTVar' (schedule events) (Map.insertWith (++) due [k])
+            modifyTVar' (wakeups events) succ
+        Nothing -> STM.delete k (slots events)
+
+-- | Runs the delayed events once due, and sleeps until the next one is
+runDelayedEvents :: (Eq k, Hashable k) => Events k -> IO Void
+runDelayedEvents events = forever $ do
+    seen <- readTVarIO (wakeups events)
+    now <- getMonotonicTime
+    ran <- mask $ \restore -> do
+        due <- atomically (takeDue now)
+        restore (runAll (map snd due))
+            `finally` atomically (for_ due (finishRunning events . fst))
+        pure (not (null due))
+    unless ran $ waitForWork seen now
+  where
+    takeDue now = do
+        (ready, later) <- Map.spanAntitone (<= now) <$> readTVar (schedule events)
+        writeTVar (schedule events) later
+        catMaybes <$> sequence
+            [ claim at k | (at, ks) <- Map.toList ready, k <- ks ]
+
+    -- Skips stale entries, and running keys that 'finishRunning' reschedules
+    claim at k = do
+        slot <- STM.lookup k (slots events)
+        case slot of
+            Just (Slot False (Just (due, fire))) | due == at -> do
+                STM.insert (Slot True Nothing) k (slots events)
+                pure (Just (k, fire))
+            _ -> pure Nothing
+
+    runAll [fire] = void (tryAny fire)
+    runAll fires  = mapConcurrently_ (void . tryAny) fires
+
+    waitForWork seen now = do
+        next <- Map.lookupMin <$> readTVarIO (schedule events)
+        timer <- case next of
+            Nothing       -> newTVarIO False
+            Just (due, _) -> registerDelay (ceiling ((due - now) * 1e6))
+        atomically $ do
+            fired <- readTVar timer
+            woken <- (/= seen) <$> readTVar (wakeups events)
+            check (fired || woken)
 
 -- | Debouncer used in the DAML CLI compiler that emits events immediately.
 noopDebouncer :: Debouncer k
-noopDebouncer = Debouncer $ \_ _ a -> a
+noopDebouncer = Debouncer $ \_ _ fire -> fire

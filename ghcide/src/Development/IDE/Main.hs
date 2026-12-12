@@ -34,7 +34,7 @@ import           Development.IDE                          (Action,
                                                            Priority (Debug),
                                                            Rules)
 import           Development.IDE.Core.Debouncer           (Debouncer,
-                                                           newAsyncDebouncer)
+                                                           withAsyncDebouncer)
 import           Development.IDE.Core.FileStore           (isWatchSupported,
                                                            setSomethingModified)
 import           Development.IDE.Core.IdeConfiguration    (IdeConfiguration (..),
@@ -224,7 +224,7 @@ data Arguments = Arguments
     , argsLspOptions             :: LSP.Options
     , argsDefaultHlsConfig       :: Config
     , argsGetHieDbLoc            :: FilePath -> IO FilePath -- ^ Map project roots to the location of the hiedb for the project
-    , argsDebouncer              :: IO (Debouncer NormalizedUri) -- ^ Debouncer used for diagnostics
+    , argsDebouncer              :: (Debouncer NormalizedUri -> IO ()) -> IO () -- ^ Debouncer used for diagnostics
     , argsHandleIn               :: IO Handle
     , argsHandleOut              :: IO Handle
     , argsThreads                :: Maybe Natural
@@ -256,7 +256,7 @@ defaultArguments recorder projectRoot plugins = Arguments
             }
         , argsDefaultHlsConfig = def
         , argsGetHieDbLoc = getHieDbLoc
-        , argsDebouncer = newAsyncDebouncer
+        , argsDebouncer = withAsyncDebouncer
         , argsThreads = Nothing
         , argsHandleIn = do
                 -- Move stdin to another file descriptor and point stdin at an
@@ -363,14 +363,13 @@ defaultMain recorder Arguments{..} = withHeapStats (cmapWithPrio LogHeapStats re
         -- install the kick action, which triggers a typecheck on every
         -- Shake database restart, i.e. on every user edit.
 
-    debouncer <- argsDebouncer
     inH <- argsHandleIn
     outH <- argsHandleOut
 
     numProcessors <- getNumProcessors
     let numCapabilities = max 1 $ maybe (numProcessors `div` 2) fromIntegral argsThreads
 
-    case argCommand of
+    argsDebouncer $ \debouncer -> case argCommand of
         LSP -> withNumCapabilities numCapabilities $ do
             ioT <- offsetTime
             logWith recorder Info $ LogLspStart (pluginId <$> ipMap argsHlsPlugins)
